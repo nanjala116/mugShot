@@ -1,43 +1,76 @@
 #pragma once
 
-#include "MemoryPool.h" // Include our custom MemoryPool header
 #include "ofMain.h"
-#include "ofxOpenCv.h"
+#include "ofxdlib.h"
+
+// Defines the different states of our game.
+enum class GameState {
+	ENROLL_PLAYER_1,
+	ENROLL_PLAYER_2,
+	GAMEPLAY,
+	GAME_OVER
+};
+
+// The facial expressions our game can recognize.
+enum class FacialExpression {
+	NEUTRAL,
+	SMILE,
+	SURPRISE,
+	WINK, // Added for cheat option
+	UNKNOWN
+};
+
+// Stores the static profile for an enrolled player, including their "face fingerprint".
+struct PlayerProfile {
+	int id;
+	ofColor color;
+	dlib::matrix<float, 0, 1> descriptor; // The 128-d facial descriptor.
+
+	// Game-specific data
+	FacialExpression requiredExpression = FacialExpression::SMILE;
+	float score = 0;
+};
+
+// Stores the dynamic data for a face detected in the live video frame.
+struct LivePlayer {
+	int id = -1; // -1 means "Unknown"
+	ofRectangle box;
+	FacialExpression currentExpression = FacialExpression::NEUTRAL;
+};
 
 class ofApp : public ofBaseApp {
-
 public:
-	// Core lifecycle
 	void setup() override;
 	void update() override;
 	void draw() override;
-	void exit() override;
-
-	// Event handlers
 	void keyPressed(int key) override;
-	void keyReleased(int key) override;
-	void mouseMoved(int x, int y) override;
-	void mouseDragged(int x, int y, int button) override;
-	void mousePressed(int x, int y, int button) override;
-	void mouseReleased(int x, int y, int button) override;
-	void mouseScrolled(int x, int y, float scrollX, float scrollY) override;
-	void mouseEntered(int x, int y) override;
-	void mouseExited(int x, int y) override;
-	void windowResized(int w, int h) override;
-	void dragEvent(ofDragInfo dragInfo) override;
-	void gotMessage(ofMessage msg) override;
 
-	// OpenCV-related members
+private:
+	// --- Helper Methods ---
+	void initializeCamera();
+	bool processEnrollmentPhoto(const ofImage & photo, int playerID);
+	FacialExpression classifyExpression(const dlib::full_object_detection & landmarks);
+	void resetGame();
+
+	// --- dlib Models ---
+	dlib::shape_predictor landmark_predictor;
+	dlib::frontal_face_detector face_detector;
+	dlib::facerec_v1 face_recognizer;
+
+	// --- Core App Members ---
 	ofVideoGrabber cam;
-	ofxCvColorImage colorImg;
-	ofxCvGrayscaleImage grayImg;
-	ofxCvHaarFinder haarFinder;
+	ofImage p1_photo, p2_photo; // To display the captured mugshots
 
-	// Custom Memory Management for Detections
-	MemoryPool<Detection> detectionPool; // Our custom memory pool for Detection objects
-	std::vector<Detection *> currentDetections; // Pointers to Detection objects managed by the pool
+	// --- Game State Management ---
+	GameState currentState = GameState::ENROLL_PLAYER_1;
+	float timeOfLastSwitch = 0.0f;
+	float gameTimer = 30.0f; // 30-second game round
 
-	// Image loading members
-	ofImage loadedImage; // To hold the static image
-	bool useCamera; // Flag to switch between camera and image
+	std::vector<PlayerProfile> player_profiles; // Our DB of enrolled players
+	std::vector<LivePlayer> live_players; // Faces detected in the current frame
+
+	// --- Cheat/Debug Options ---
+	bool cheats_enabled = false;
+	FacialExpression p1_cheat_expr = FacialExpression::NEUTRAL;
+	FacialExpression p2_cheat_expr = FacialExpression::NEUTRAL;
 };

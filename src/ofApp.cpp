@@ -1,173 +1,296 @@
 #include "ofApp.h"
 
+// --- Constants for Expression Classification ---
+const float MOUTH_ASPECT_RATIO_SMILE_THRESHOLD = 0.4;
+const float EYE_ASPECT_RATIO_SURPRISE_THRESHOLD = 0.35;
+const float EYE_ASPECT_RATIO_WINK_THRESHOLD = 0.15;
+const float RECOGNITION_THRESHOLD = 0.6; // dlib's recommended threshold for face matching
+
 //--------------------------------------------------------------
 void ofApp::setup() {
-	ofSetWindowTitle("MugShot - Face Detection");
+	ofSetWindowTitle("MugShot - Expression Hero");
 	ofSetFrameRate(30);
+	ofSetBackgroundColor(20);
 
-	// --- Configuration ---
-	// Set to true to use webcam, false to use a static image
-	useCamera = true;
-	// If using static image, specify path here
-	std::string imagePath = "resources/images/test_image.jpg"; // MAKE SURE THIS PATH IS CORRECT AND IMAGE EXISTS
+	initializeCamera();
 
-	// Setup camera if enabled
-	if (useCamera) {
-		cam.setDeviceID(0);
-		cam.setDesiredFrameRate(30);
-		cam.initGrabber(640, 480);
-		// Allocate OpenCV images based on camera resolution
-		colorImg.allocate(cam.getWidth(), cam.getHeight());
-		grayImg.allocate(cam.getWidth(), cam.getHeight());
-	} else {
-		// Load static image if camera is disabled
-		if (loadedImage.load(imagePath)) {
-			std::cout << "[ofApp] Loaded image: " << imagePath << std::endl;
-			// Allocate OpenCV images based on loaded image dimensions
-			colorImg.allocate(loadedImage.getWidth(), loadedImage.getHeight());
-			grayImg.allocate(loadedImage.getWidth(), loadedImage.getHeight());
-		} else {
-			std::cerr << "[ofApp] Error: Could not load image: " << imagePath << ". Falling back to camera." << std::endl;
-			useCamera = true; // Fallback to camera if image fails to load
-			cam.setDeviceID(0);
-			cam.setDesiredFrameRate(30);
-			cam.initGrabber(640, 480);
-			colorImg.allocate(cam.getWidth(), cam.getHeight());
-			grayImg.allocate(cam.getWidth(), cam.getHeight());
-		}
+	// --- Load dlib Models ---
+	try {
+		face_detector = dlib::get_frontal_face_detector();
+		dlib::deserialize(ofToDataPath("shape_predictor_68_face_landmarks.dat")) >> landmark_predictor;
+		dlib::deserialize(ofToDataPath("dlib_face_recognition_resnet_model_v1.dat")) >> face_recognizer;
+		ofLogNotice("ofApp") << "dlib models loaded successfully.";
+	} catch (const std::exception & e) {
+		ofLogError("ofApp") << "Error loading dlib models: " << e.what();
+		ofExit(); // Critical error, cannot continue
 	}
-
-	// Load Haar cascade (included in openFrameworks addons/ofxOpenCv/data)
-	haarFinder.setup("haarcascade_frontalface_default.xml");
-
-	// Initialize our custom memory pool for detections
-	detectionPool = MemoryPool<Detection>(100); // Enough space for 100 potential faces
-	currentDetections.reserve(100);
 }
 
 //--------------------------------------------------------------
 void ofApp::update() {
-	// 1. Deallocate previous frame/image detections back to the pool
-	for (auto * detPtr : currentDetections) {
-		detPtr->~Detection(); // Explicitly call destructor for objects in pool
-		detectionPool.deallocate(detPtr);
-	}
-	currentDetections.clear(); // Clear the vector of pointers
+	cam.update();
+	if (!cam.isFrameNew() && currentState == GameState::GAMEPLAY) return;
 
-	// 2. Get new frame/image data
-	bool newFrameReady = false;
-	if (useCamera) {
-		cam.update();
-		newFrameReady = cam.isFrameNew();
-	} else {
-		// For static image, we only process it once, or on demand (e.g., key press)
-		// For simplicity, we'll re-process it every update loop if not using camera
-		// In a real app, you'd only process static image once or on a trigger.
-		newFrameReady = true;
-	}
+	// State machine for the game
+	switch (currentState) {
+	case GameState::ENROLL_PLAYER_1:
+	case GameState::ENROLL_PLAYER_2:
+		// No logic needed here, input is handled in keyPressed
+		break;
 
-	if (newFrameReady) {
-		// Set OpenCV image from source
-		if (useCamera) {
-			colorImg.setFromPixels(cam.getPixels());
-		} else {
-			colorImg.setFromPixels(loadedImage.getPixels());
-		}
+	case GameState::GAMEPLAY: {
+		live_players.clear();
+		dlib::matrix<dlib::rgb_pixel> dlib_img;
+		ofxdlib::toDlib(cam.getPixels(), dlib_img);
 
-		grayImg = colorImg; // convert to grayscale
-		haarFinder.findHaarObjects(grayImg); // detect faces
+		auto detected_faces = face_detector(dlib_img);
 
-		// 3. Allocate new detections from our custom pool
-		for (unsigned int i = 0; i < haarFinder.blobs.size(); i++) {
-			void * mem = detectionPool.allocate();
-			if (mem) {
-				// Use placement new to construct the Detection object in the pooled memory
-				Detection * newDet = new (mem) Detection(
-					haarFinder.blobs[i].boundingRect.x,
-					haarFinder.blobs[i].boundingRect.y,
-					haarFinder.blobs[i].boundingRect.width,
-					haarFinder.blobs[i].boundingRect.height);
-				currentDetections.push_back(newDet);
-			} else {
-				std::cerr << "[ofApp] Warning: Detection pool exhausted for this frame!" << std::endl;
-				break;
+		for (const auto & face_rect : detected_faces) {
+			auto shape = landmark_predictor(dlib_img, face_rect);
+			dlib::matrix<float, 0, 1> live_descriptor = face_recognizer.compute_face_descriptor(dlib_img, shape);
+
+			float min_dist = 1.0;
+			int best_match_id = -1;
+			for (const auto & profile : player_profiles) {
+				float dist = dlib::length(live_descriptor - profile.descriptor);
+				if (dist < min_dist) {
+					min_dist = dist;
+					best_match_id = profile.id;
+				}
 			}
+
+			LivePlayer live_p;
+			live_p.box = ofxdlib::toOf(face_rect);
+			live_p.currentExpression = classifyExpression(shape);
+
+			if (best_match_id != -1 && min_dist < RECOGNITION_THRESHOLD) {
+				live_p.id = best_match_id;
+
+				// Apply cheats if enabled
+				if (cheats_enabled) {
+					if (live_p.id == 1) live_p.currentExpression = p1_cheat_expr;
+					if (live_p.id == 2) live_p.currentExpression = p2_cheat_expr;
+				}
+
+				// Update score for the correct player profile
+				for (auto & profile : player_profiles) {
+					if (profile.id == live_p.id && live_p.currentExpression == profile.requiredExpression) {
+						profile.score += 10 * ofGetLastFrameTime();
+					}
+				}
+			}
+			live_players.push_back(live_p);
 		}
+
+		// Update game timer
+		gameTimer -= ofGetLastFrameTime();
+		if (gameTimer <= 0) {
+			currentState = GameState::GAME_OVER;
+		}
+
+		// Switch required expressions every 5 seconds
+		if (ofGetElapsedTimef() - timeOfLastSwitch > 5.0f) {
+			for (auto & profile : player_profiles) {
+				int random = ofRandom(3); // 0, 1, or 2
+				if (random == 0)
+					profile.requiredExpression = FacialExpression::SMILE;
+				else if (random == 1)
+					profile.requiredExpression = FacialExpression::SURPRISE;
+				else
+					profile.requiredExpression = FacialExpression::WINK;
+			}
+			timeOfLastSwitch = ofGetElapsedTimef();
+		}
+		break;
+	}
+	case GameState::GAME_OVER:
+		// Game is over, no update logic needed
+		break;
 	}
 }
 
 //--------------------------------------------------------------
 void ofApp::draw() {
 	ofSetColor(255);
-	if (useCamera) {
-		cam.draw(0, 0);
-	} else {
-		loadedImage.draw(0, 0);
+	cam.draw(0, 0);
+
+	// --- Draw UI based on Game State ---
+	if (currentState == GameState::ENROLL_PLAYER_1) {
+		ofDrawBitmapStringHighlight("PLAYER 1: Look at the camera and press [SPACE] to take your MugShot!", ofGetWidth() / 2 - 250, 100, ofColor::black, ofColor::cyan);
+	} else if (currentState == GameState::ENROLL_PLAYER_2) {
+		ofDrawBitmapStringHighlight("PLAYER 2: Your turn! Press [SPACE] to take your MugShot!", ofGetWidth() / 2 - 250, 100, ofColor::black, ofColor::magenta);
+		ofSetColor(255);
+		p1_photo.draw(10, 10, 160, 120);
+		ofDrawBitmapStringHighlight("P1 Locked In", 10, 140);
+	} else if (currentState == GameState::GAMEPLAY || currentState == GameState::GAME_OVER) {
+		// Draw live player boxes and info
+		for (const auto & live_p : live_players) {
+			ofColor c = ofColor::yellow;
+			std::string label = "Unknown";
+			if (live_p.id != -1) {
+				for (const auto & profile : player_profiles) {
+					if (profile.id == live_p.id) {
+						c = profile.color;
+						label = "P" + ofToString(profile.id);
+						break;
+					}
+				}
+			}
+			ofNoFill();
+			ofSetColor(c);
+			ofSetLineWidth(3);
+			ofDrawRectangle(live_p.box);
+			ofDrawBitmapStringHighlight(label, live_p.box.getTopLeft() + ofPoint(5, 20), ofColor::black, c);
+		}
+
+		// Draw main game UI
+		int y_offset = 40;
+		for (const auto & profile : player_profiles) {
+			std::string required_expr_str;
+			switch (profile.requiredExpression) {
+			case FacialExpression::SMILE:
+				required_expr_str = "SMILE! :)";
+				break;
+			case FacialExpression::SURPRISE:
+				required_expr_str = "SURPRISE! :O";
+				break;
+			case FacialExpression::WINK:
+				required_expr_str = "WINK! ;)";
+				break;
+			default:
+				break;
+			}
+			std::string player_info = "P" + ofToString(profile.id) + " Score: " + ofToString(static_cast<int>(profile.score)) + " | DO: " + required_expr_str;
+			ofDrawBitmapStringHighlight(player_info, 20, y_offset, ofColor::black, profile.color);
+			y_offset += 30;
+		}
+		ofDrawBitmapStringHighlight("Time: " + ofToString(static_cast<int>(gameTimer)), ofGetWidth() - 150, 40);
 	}
 
-	// Draw detected faces using our custom-managed detections
-	ofNoFill();
-	ofSetColor(ofColor::red);
-	for (const auto * det : currentDetections) {
-		ofDrawRectangle(det->x, det->y, det->width, det->height);
+	if (currentState == GameState::GAME_OVER) {
+		ofSetColor(0, 180);
+		ofDrawRectangle(0, 0, ofGetWidth(), ofGetHeight());
+		std::string winner_text;
+		if (player_profiles.size() == 2) {
+			if (player_profiles[0].score > player_profiles[1].score)
+				winner_text = "PLAYER 1 WINS!";
+			else if (player_profiles[1].score > player_profiles[0].score)
+				winner_text = "PLAYER 2 WINS!";
+			else
+				winner_text = "IT'S A TIE!";
+		}
+		ofDrawBitmapStringHighlight("GAME OVER", ofGetWidth() / 2 - 50, ofGetHeight() / 2 - 20);
+		ofDrawBitmapStringHighlight(winner_text, ofGetWidth() / 2 - 80, ofGetHeight() / 2 + 20);
+		ofDrawBitmapStringHighlight("Press [R] to play again", ofGetWidth() / 2 - 100, ofGetHeight() / 2 + 60);
 	}
 
-	// Show count and active allocations from pool
-	ofSetColor(255);
-	ofDrawBitmapString("Faces detected: " + ofToString(currentDetections.size()), 20, 20);
-	ofDrawBitmapString("Pool active allocations: " + ofToString(detectionPool.getActiveAllocations()), 20, 40);
-
-	// Add instructions for switching
-	ofDrawBitmapString("Press 'c' to toggle Camera/Image", 20, ofGetHeight() - 40);
-	ofDrawBitmapString("Press 's' for Screenshot", 20, ofGetHeight() - 20);
-}
-
-//--------------------------------------------------------------
-void ofApp::exit() {
-	cam.close();
+	if (cheats_enabled) {
+		ofDrawBitmapStringHighlight("CHEATS ENABLED", 20, ofGetHeight() - 20, ofColor::red, ofColor::white);
+	}
 }
 
 //--------------------------------------------------------------
 void ofApp::keyPressed(int key) {
-	if (key == 's') {
-		ofSaveScreen("screenshot_" + ofGetTimestampString() + ".png");
-	} else if (key == 'c') {
-		useCamera = !useCamera;
-		std::cout << "[ofApp] Switched to " << (useCamera ? "Camera" : "Image") << " mode." << std::endl;
-		// Re-initialize camera/image if switching
-		if (useCamera) {
-			cam.initGrabber(640, 480);
-			colorImg.allocate(cam.getWidth(), cam.getHeight());
-			grayImg.allocate(cam.getWidth(), cam.getHeight());
-		} else {
-			// Reload the image to ensure it's ready
-			std::string imagePath = "resources/images/test_image.jpg"; // MAKE SURE THIS PATH IS CORRECT AND IMAGE EXISTS
-			if (loadedImage.load(imagePath)) {
-				colorImg.allocate(loadedImage.getWidth(), loadedImage.getHeight());
-				grayImg.allocate(loadedImage.getWidth(), loadedImage.getHeight());
-			} else {
-				std::cerr << "[ofApp] Error: Could not load image: " << imagePath << ". Staying in Camera mode." << std::endl;
-				useCamera = true; // Stay in camera mode if image fails to load
+	if (key == ' ') { // Spacebar to capture photo
+		if (currentState == GameState::ENROLL_PLAYER_1) {
+			p1_photo.setFromPixels(cam.getPixels());
+			if (processEnrollmentPhoto(p1_photo, 1)) {
+				currentState = GameState::ENROLL_PLAYER_2;
+			}
+		} else if (currentState == GameState::ENROLL_PLAYER_2) {
+			p2_photo.setFromPixels(cam.getPixels());
+			if (processEnrollmentPhoto(p2_photo, 2)) {
+				timeOfLastSwitch = ofGetElapsedTimef();
+				currentState = GameState::GAMEPLAY;
 			}
 		}
-		// Clear previous detections when switching modes
-		for (auto * detPtr : currentDetections) {
-			detPtr->~Detection();
-			detectionPool.deallocate(detPtr);
-		}
-		currentDetections.clear();
+	}
+
+	if (key == 'r' || key == 'R') {
+		resetGame();
+	}
+
+	if (key == 'c' || key == 'C') {
+		cheats_enabled = !cheats_enabled;
+	}
+
+	// --- Cheat Keybinds ---
+	if (cheats_enabled) {
+		// Player 1 Cheats (Q, W, E)
+		if (key == 'q') p1_cheat_expr = FacialExpression::NEUTRAL;
+		if (key == 'w') p1_cheat_expr = FacialExpression::SMILE;
+		if (key == 'e') p1_cheat_expr = FacialExpression::SURPRISE;
+		// Player 2 Cheats (A, S, D)
+		if (key == 'a') p2_cheat_expr = FacialExpression::NEUTRAL;
+		if (key == 's') p2_cheat_expr = FacialExpression::SMILE;
+		if (key == 'd') p2_cheat_expr = FacialExpression::SURPRISE;
 	}
 }
 
 //--------------------------------------------------------------
-void ofApp::keyReleased(int key) { }
-void ofApp::mouseMoved(int x, int y) { }
-void ofApp::mouseDragged(int x, int y, int button) { }
-void ofApp::mousePressed(int x, int y, int button) { }
-void ofApp::mouseReleased(int x, int y, int button) { }
-void ofApp::mouseScrolled(int x, int y, float scrollX, float scrollY) { }
-void ofApp::mouseEntered(int x, int y) { }
-void ofApp::mouseExited(int x, y) { }
-void ofApp::windowResized(int w, int h) { }
-void ofApp::gotMessage(ofMessage msg) { }
-void ofApp::dragEvent(ofDragInfo dragInfo) { }
+bool ofApp::processEnrollmentPhoto(const ofImage & photo, int playerID) {
+	dlib::matrix<dlib::rgb_pixel> dlib_img;
+	ofxdlib::toDlib(photo, dlib_img);
+	auto faces = face_detector(dlib_img);
+	if (faces.size() != 1) {
+		ofLogWarning("Enrollment") << "Failed for P" << playerID << ". Found " << faces.size() << " faces. Please try again.";
+		return false;
+	}
+	auto shape = landmark_predictor(dlib_img, faces[0]);
+	dlib::matrix<float, 0, 1> descriptor = face_recognizer.compute_face_descriptor(dlib_img, shape);
+	player_profiles.push_back({ playerID, (playerID == 1) ? ofColor::cyan : ofColor::magenta, descriptor });
+	ofLogNotice("Enrollment") << "Successfully enrolled Player " << playerID;
+	return true;
+}
+
+//--------------------------------------------------------------
+FacialExpression ofApp::classifyExpression(const dlib::full_object_detection & landmarks) {
+	if (landmarks.num_parts() != 68) return FacialExpression::UNKNOWN;
+
+	auto get_ear = [&](int start_index) {
+		float a = dlib::length(landmarks.part(start_index + 1) - landmarks.part(start_index + 5));
+		float b = dlib::length(landmarks.part(start_index + 2) - landmarks.part(start_index + 4));
+		float c = dlib::length(landmarks.part(start_index) - landmarks.part(start_index + 3));
+		if (c < 1.0f) return 0.0f;
+		return (a + b) / (2.0f * c);
+	};
+
+	float left_ear = get_ear(36);
+	float right_ear = get_ear(42);
+	float avg_ear = (left_ear + right_ear) / 2.0f;
+
+	if (avg_ear > EYE_ASPECT_RATIO_SURPRISE_THRESHOLD) {
+		return FacialExpression::SURPRISE;
+	}
+
+	if ((left_ear < EYE_ASPECT_RATIO_WINK_THRESHOLD && right_ear > EYE_ASPECT_RATIO_WINK_THRESHOLD * 1.5) || (right_ear < EYE_ASPECT_RATIO_WINK_THRESHOLD && left_ear > EYE_ASPECT_RATIO_WINK_THRESHOLD * 1.5)) {
+		return FacialExpression::WINK;
+	}
+
+	float mouth_width = dlib::length(landmarks.part(48) - landmarks.part(54));
+	float mouth_height = dlib::length(landmarks.part(51) - landmarks.part(57));
+	if (mouth_width < 1.0f) return FacialExpression::NEUTRAL;
+	float mouth_aspect_ratio = mouth_height / mouth_width;
+
+	if (mouth_aspect_ratio > MOUTH_ASPECT_RATIO_SMILE_THRESHOLD) {
+		return FacialExpression::SMILE;
+	}
+
+	return FacialExpression::NEUTRAL;
+}
+
+//--------------------------------------------------------------
+void ofApp::initializeCamera() {
+	cam.setDeviceID(0);
+	cam.setDesiredFrameRate(30);
+	cam.initGrabber(1280, 720); // Higher resolution for better detection
+}
+
+//--------------------------------------------------------------
+void ofApp::resetGame() {
+	player_profiles.clear();
+	live_players.clear();
+	gameTimer = 30.0f;
+	currentState = GameState::ENROLL_PLAYER_1;
+	ofLogNotice("ofApp") << "Game has been reset.";
+}
